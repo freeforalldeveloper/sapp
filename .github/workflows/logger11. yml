@@ -1,0 +1,1371 @@
+name: Build APK v21
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/nrelocal
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SolarMonitor"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.nrelocal'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.nrelocal'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 19
+                  versionName '11.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+              <application android:label="Solar Monitor" android:usesCleartextTraffic="true">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".MainActivity$MonitorService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync"/>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/nrelocal/MainActivity.java <<'EOF'
+          package com.example.nrelocal;
+          import android.app.Activity;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.res.Configuration;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.AudioManager;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.media.ToneGenerator;
+          import android.net.Uri;
+          import android.net.wifi.WifiManager;
+          import android.os.Bundle;
+          import android.os.IBinder;
+          import android.os.Vibrator;
+          import android.text.InputType;
+          import android.view.View;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          public class MainActivity extends Activity {
+              // ===== SETTINGS (saved locally, loaded on launch) =====
+              double logChangeW = 50, alarmMarginW = 200, highlightW = 200;
+              double loadWarnW = 1000, loadCritW = 2000, pvLowW = 500;
+              double tempWarnC = 65, tempCritC = 75, battLowPct = 20, overloadW = 5500;
+              int snoozeMin = 30, keepNotifyMin = 10, unitsAfterMin = 10;
+              boolean alarmOn = true, keepNotify = false;
+              double pvUnits = 0, wapdaUnits = 0;
+              long trackingStart = 0, lastEnergyAt = 0;
+              String[] setKeys = {"logChangeW","alarmMarginW","highlightW","loadWarnW",
+                  "loadCritW","pvLowW","tempWarnC","tempCritC","battLowPct","overloadW",
+                  "snoozeMin","keepNotifyMin","unitsAfterMin"};
+              String[] setLabels = {"Log load change threshold (W)",
+                  "Alarm: Wapda > PV + this (W)", "Card highlight change (W)",
+                  "Load warning (W)", "Load critical (W)", "PV low warning (W)",
+                  "Temperature warning (C)", "Temperature critical (C)",
+                  "Battery low (%)", "Overload (W)", "Snooze (minutes)",
+                  "Keep notify every (minutes)", "Show units after (minutes)"};
+              EditText[] setInputs = new EditText[13];
+              void loadSettings(){
+                  SharedPreferences sp = getSharedPreferences("settings", MODE_PRIVATE);
+                  logChangeW = sp.getFloat("logChangeW", 50);
+                  alarmMarginW = sp.getFloat("alarmMarginW", 200);
+                  highlightW = sp.getFloat("highlightW", 200);
+                  loadWarnW = sp.getFloat("loadWarnW", 1000);
+                  loadCritW = sp.getFloat("loadCritW", 2000);
+                  pvLowW = sp.getFloat("pvLowW", 500);
+                  tempWarnC = sp.getFloat("tempWarnC", 65);
+                  tempCritC = sp.getFloat("tempCritC", 75);
+                  battLowPct = sp.getFloat("battLowPct", 20);
+                  overloadW = sp.getFloat("overloadW", 5500);
+                  snoozeMin = sp.getInt("snoozeMin", 30);
+                  keepNotifyMin = sp.getInt("keepNotifyMin", 10);
+                  unitsAfterMin = sp.getInt("unitsAfterMin", 10);
+                  alarmOn = sp.getBoolean("alarmOn", true);
+                  keepNotify = sp.getBoolean("keepNotify", false);
+                  pvUnits = sp.getFloat("pvUnits", 0);
+                  wapdaUnits = sp.getFloat("wapdaUnits", 0);
+                  trackingStart = sp.getLong("trackingStart", 0);
+                  if(trackingStart == 0){
+                      trackingStart = System.currentTimeMillis();
+                      sp.edit().putLong("trackingStart", trackingStart).apply();
+                  }
+              }
+              double[] setValues(){
+                  return new double[]{logChangeW, alarmMarginW, highlightW, loadWarnW,
+                      loadCritW, pvLowW, tempWarnC, tempCritC, battLowPct, overloadW,
+                      snoozeMin, keepNotifyMin, unitsAfterMin};
+              }
+              void saveSettings(){
+                  try{
+                      double[] v = new double[13];
+                      for(int i=0;i<13;i++)
+                          v[i] = Double.parseDouble(setInputs[i].getText().toString().trim());
+                      logChangeW=v[0]; alarmMarginW=v[1]; highlightW=v[2]; loadWarnW=v[3];
+                      loadCritW=v[4]; pvLowW=v[5]; tempWarnC=v[6]; tempCritC=v[7];
+                      battLowPct=v[8]; overloadW=v[9];
+                      snoozeMin=(int)v[10]; keepNotifyMin=(int)v[11]; unitsAfterMin=(int)v[12];
+                      SharedPreferences.Editor e =
+                          getSharedPreferences("settings", MODE_PRIVATE).edit();
+                      for(int i=0;i<10;i++) e.putFloat(setKeys[i], (float)v[i]);
+                      e.putInt("snoozeMin", snoozeMin);
+                      e.putInt("keepNotifyMin", keepNotifyMin);
+                      e.putInt("unitsAfterMin", unitsAfterMin);
+                      e.putBoolean("alarmOn", alarmOn);
+                      e.putBoolean("keepNotify", keepNotify);
+                      e.apply();
+                      Toast.makeText(this, "Settings save ho gayin", Toast.LENGTH_SHORT).show();
+                      addLog("⚙ Settings save ho gayin");
+                  }catch(Exception ex){
+                      Toast.makeText(this, "Koi field khali ya galat hai", Toast.LENGTH_SHORT).show();
+                  }
+              }
+              void saveUnits(){
+                  getSharedPreferences("settings", MODE_PRIVATE).edit()
+                      .putFloat("pvUnits", (float)pvUnits)
+                      .putFloat("wapdaUnits", (float)wapdaUnits).apply();
+              }
+              // ===== /SETTINGS =====
+              // ===== GRAPH DATA + HISTORY FILE =====
+              ArrayList<double[]> samples = new ArrayList<>();
+              ArrayList<double[]> history = new ArrayList<>();
+              int graphRangeMin = 60;
+              GraphView graphWatts, graphUnits, graphBatt;
+              long curMinute = -1;
+              double sumPv, sumWapda, sumLoad, sumBatt, sumTemp;
+              int sumCount = 0;
+              double lastMinPvUnits = -1, lastMinWapdaUnits = -1;
+              void loadHistory(){
+                  try{
+                      BufferedReader br = new BufferedReader(
+                          new InputStreamReader(openFileInput("history.csv")));
+                      String line;
+                      long cutoff = System.currentTimeMillis() - 24*3600*1000L;
+                      while((line = br.readLine()) != null){
+                          String[] p = line.split(",");
+                          if(p.length >= 8){
+                              double[] e = new double[8];
+                              for(int i=0;i<8;i++) e[i] = Double.parseDouble(p[i]);
+                              if(e[0] > cutoff) history.add(e);
+                          }
+                      }
+                      br.close();
+                  }catch(Exception ignored){}
+              }
+              void saveHistory(){
+                  try{
+                      long cutoff = System.currentTimeMillis() - 24*3600*1000L;
+                      while(!history.isEmpty() && history.get(0)[0] < cutoff) history.remove(0);
+                      PrintWriter pw = new PrintWriter(
+                          new OutputStreamWriter(openFileOutput("history.csv", MODE_PRIVATE)));
+                      for(double[] e : history){
+                          pw.println(String.format(Locale.US,
+                              "%.0f,%.1f,%.1f,%.1f,%.1f,%.1f,%.5f,%.5f",
+                              e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7]));
+                      }
+                      pw.close();
+                  }catch(Exception ignored){}
+              }
+              void recordSample(double pvW, double wapdaW, double loadW, double batt, double temp){
+                  long now = System.currentTimeMillis();
+                  samples.add(new double[]{now, pvW, wapdaW, loadW, batt, temp});
+                  long cutoff = now - 6*3600*1000L;
+                  while(!samples.isEmpty() && samples.get(0)[0] < cutoff) samples.remove(0);
+                  long minute = now / 60000;
+                  if(curMinute == -1){
+                      curMinute = minute;
+                      lastMinPvUnits = pvUnits; lastMinWapdaUnits = wapdaUnits;
+                  }
+                  if(minute != curMinute && sumCount > 0){
+                      history.add(new double[]{curMinute*60000.0,
+                          sumPv/sumCount, sumWapda/sumCount, sumLoad/sumCount,
+                          sumBatt/sumCount, sumTemp/sumCount,
+                          Math.max(0, pvUnits - lastMinPvUnits),
+                          Math.max(0, wapdaUnits - lastMinWapdaUnits)});
+                      saveHistory();
+                      curMinute = minute;
+                      sumPv=sumWapda=sumLoad=sumBatt=sumTemp=0; sumCount=0;
+                      lastMinPvUnits = pvUnits; lastMinWapdaUnits = wapdaUnits;
+                  }
+                  sumPv+=pvW; sumWapda+=wapdaW; sumLoad+=loadW;
+                  sumBatt+=batt; sumTemp+=temp; sumCount++;
+                  runOnUiThread(() -> {
+                      if(graphWatts != null) graphWatts.invalidate();
+                      if(graphUnits != null) graphUnits.invalidate();
+                      if(graphBatt != null) graphBatt.invalidate();
+                  });
+              }
+              ArrayList<double[]> pointsForRange(){
+                  long cutoff = System.currentTimeMillis() - graphRangeMin*60000L;
+                  ArrayList<double[]> src = graphRangeMin > 360 ? history : samples;
+                  ArrayList<double[]> r = new ArrayList<>();
+                  for(double[] e : src) if(e[0] >= cutoff) r.add(e);
+                  return r;
+              }
+              class GraphView extends View {
+                  int mode;
+                  GraphView(Context c, int mode){ super(c); this.mode = mode; }
+                  protected void onDraw(Canvas cv){
+                      super.onDraw(cv);
+                      float W = getWidth(), H = getHeight();
+                      float left = 90, right = W - 20, top = 30, bottom = H - 60;
+                      Paint grid = new Paint();
+                      grid.setColor(Color.parseColor(dark ? "#2A323D" : "#8FB2BC"));
+                      grid.setStrokeWidth(2);
+                      Paint txt = new Paint();
+                      txt.setColor(Color.parseColor(SUB));
+                      txt.setTextSize(30);
+                      txt.setAntiAlias(true);
+                      for(int i=0;i<=4;i++){
+                          float y = top + (bottom-top)*i/4;
+                          cv.drawLine(left, y, right, y, grid);
+                      }
+                      if(mode == 1){ drawUnits(cv, left, right, top, bottom, txt); return; }
+                      ArrayList<double[]> pts = pointsForRange();
+                      if(pts.size() < 2){
+                          cv.drawText("Data aa raha hai...", left+20, H/2, txt);
+                          return;
+                      }
+                      double max = mode == 2 ? 100 : 100;
+                      if(mode == 0){
+                          for(double[] e : pts)
+                              max = Math.max(max, Math.max(e[1], Math.max(e[2], e[3])));
+                          max = Math.ceil(max/500.0)*500;
+                      }
+                      for(int i=0;i<=4;i++){
+                          float y = top + (bottom-top)*i/4;
+                          double val = max*(4-i)/4;
+                          cv.drawText(mode==0 ? String.valueOf(Math.round(val))
+                              : String.valueOf(Math.round(val)), 5, y+10, txt);
+                      }
+                      long t0 = System.currentTimeMillis() - graphRangeMin*60000L;
+                      long t1 = System.currentTimeMillis();
+                      java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("hh:mm");
+                      cv.drawText(sdf.format(new Date(t0)), left, H-15, txt);
+                      String end = sdf.format(new Date(t1));
+                      cv.drawText(end, right - txt.measureText(end), H-15, txt);
+                      int[] idx = mode == 0 ? new int[]{1,2,3} : new int[]{4,5};
+                      String[] cols = mode == 0
+                          ? new String[]{"#F59E0B","#38BDF8","#34D399"}
+                          : new String[]{"#A78BFA","#FB7185"};
+                      for(int s=0;s<idx.length;s++){
+                          Paint p = new Paint();
+                          p.setColor(Color.parseColor(cols[s]));
+                          p.setStrokeWidth(5);
+                          p.setStyle(Paint.Style.STROKE);
+                          p.setAntiAlias(true);
+                          Path path = new Path();
+                          boolean started = false;
+                          for(double[] e : pts){
+                              float x = left + (right-left)*(float)(e[0]-t0)/(t1-t0);
+                              float y = bottom - (bottom-top)*(float)(e[idx[s]]/max);
+                              if(!started){ path.moveTo(x,y); started = true; }
+                              else path.lineTo(x,y);
+                          }
+                          cv.drawPath(path, p);
+                      }
+                  }
+                  void drawUnits(Canvas cv, float left, float right, float top, float bottom, Paint txt){
+                      long nowHour = System.currentTimeMillis()/3600000;
+                      double[] pvH = new double[12], wapH = new double[12];
+                      for(double[] e : history){
+                          long h = (long)e[0]/3600000;
+                          int pos = (int)(h - (nowHour-11));
+                          if(pos >= 0 && pos < 12){ pvH[pos]+=e[6]; wapH[pos]+=e[7]; }
+                      }
+                      double max = 0.1;
+                      for(int i=0;i<12;i++) max = Math.max(max, Math.max(pvH[i], wapH[i]));
+                      for(int i=0;i<=4;i++){
+                          float y = top + (bottom-top)*i/4;
+                          cv.drawText(String.format(Locale.US,"%.2f", max*(4-i)/4), 5, y+10, txt);
+                      }
+                      float slot = (right-left)/12;
+                      Paint pvP = new Paint(); pvP.setColor(Color.parseColor("#F59E0B"));
+                      Paint wapP = new Paint(); wapP.setColor(Color.parseColor("#38BDF8"));
+                      java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("ha");
+                      for(int i=0;i<12;i++){
+                          float x = left + slot*i;
+                          float pvTop = bottom - (bottom-top)*(float)(pvH[i]/max);
+                          float wapTop = bottom - (bottom-top)*(float)(wapH[i]/max);
+                          cv.drawRect(x+4, pvTop, x+slot/2-2, bottom, pvP);
+                          cv.drawRect(x+slot/2+2, wapTop, x+slot-4, bottom, wapP);
+                          if(i % 3 == 0){
+                              String lab = sdf.format(new Date((nowHour-11+i)*3600000));
+                              cv.drawText(lab, x, bottom+45, txt);
+                          }
+                      }
+                  }
+              }
+              LinearLayout graphCard(String titleText, int mode){
+                  LinearLayout c = new LinearLayout(this);
+                  c.setOrientation(LinearLayout.VERTICAL);
+                  c.setPadding(24,20,24,16);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(CARD));
+                  bg.setCornerRadius(32);
+                  c.setBackground(bg);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lp.setMargins(8,0,8,20);
+                  c.setLayoutParams(lp);
+                  TextView t = new TextView(this);
+                  t.setText(titleText);
+                  t.setTextSize(16); t.setTypeface(null, Typeface.BOLD);
+                  t.setTextColor(Color.parseColor(TEXT));
+                  c.addView(t);
+                  GraphView g = new GraphView(this, mode);
+                  g.setLayoutParams(new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, 430));
+                  c.addView(g);
+                  if(mode==0) graphWatts = g;
+                  if(mode==1) graphUnits = g;
+                  if(mode==2) graphBatt = g;
+                  return c;
+              }
+              // ===== /GRAPHS =====
+              // ===== THEME =====
+              boolean dark;
+              String BG, CARD, BTN, TEXT, SUB, TABOFF, BANNERDEF;
+              void initTheme(){
+                  SharedPreferences sp = getSharedPreferences("theme", MODE_PRIVATE);
+                  boolean systemDark = (getResources().getConfiguration().uiMode
+                      & Configuration.UI_MODE_NIGHT_MASK)
+                      == Configuration.UI_MODE_NIGHT_YES;
+                  dark = sp.getBoolean("dark", systemDark);
+                  if(dark){
+                      BG="#0D1015"; CARD="#151A21"; BTN="#1B212B";
+                      TEXT="#FFFFFF"; SUB="#9AA4B2"; TABOFF="#1B212B";
+                      BANNERDEF="#232B36";
+                  } else {
+                      BG="#B6D1D8"; CARD="#C9DEE3"; BTN="#A9C6CF";
+                      TEXT="#123B7A"; SUB="#33566B"; TABOFF="#9FBEC7";
+                      BANNERDEF="#5B7C8A";
+                  }
+                  getWindow().setStatusBarColor(Color.parseColor(BG));
+                  getWindow().setNavigationBarColor(Color.parseColor(BG));
+              }
+              void toggleTheme(){
+                  getSharedPreferences("theme", MODE_PRIVATE).edit()
+                      .putBoolean("dark", !dark).apply();
+                  initTheme();
+                  buildUI();
+              }
+              // ===== /THEME =====
+              TextView status, banner, unitsView;
+              LinearLayout bannerBox, notifList, logList;
+              ScrollView dashScroll, notifScroll, logScroll, setScroll;
+              Button tabDash, tabNotif, tabLogs, tabSet;
+              int currentTab = 0;
+              TextView[] big = new TextView[8];
+              TextView[] small = new TextView[8];
+              LinearLayout[] cardBoxes = new LinearLayout[8];
+              String[] cardColors = {"#F59E0B", "#38BDF8", "#34D399", "#F472B6",
+                                     "#A78BFA", "#F472B6", "#FB7185", "#94A3B8"};
+              ProgressBar[] bars = new ProgressBar[3];
+              Button btnAlarm, btnSnooze, btnKeep;
+              long snoozeUntil = 0, lastAlarmAt = 0;
+              int lastLevel = 0;
+              ArrayList<String> notifs = new ArrayList<>();
+              ArrayList<String> logs = new ArrayList<>();
+              double prevLoadA = -1;
+              boolean initialLogDone = false;
+              boolean alarmCondWas = false;
+              double prevPvW = -1, prevWapdaW = -1;
+              double pvPeak = 0, wapdaPeak = 0;
+              boolean pvHighlighted = false, wapdaHighlighted = false;
+              boolean prevWapdaOk = true, firstReading = true;
+              boolean pvWasHigh = false, pvLowNotified = false;
+              boolean tempWarn = false, tempCrit = false;
+              boolean battLow = false, overload = false, outBad = false, gridBad = false;
+              int tid = 1;
+              String loggerIp = "192.168.100.35";
+              Socket socket; InputStream in; OutputStream out;
+              int lastFc;
+              public static class MonitorService extends Service {
+                  public IBinder onBind(Intent i){ return null; }
+                  public int onStartCommand(Intent i, int f, int id){
+                      NotificationManager nm = (NotificationManager)
+                          getSystemService(Context.NOTIFICATION_SERVICE);
+                      NotificationChannel ch = new NotificationChannel(
+                          "monitor", "Solar Monitor Background",
+                          NotificationManager.IMPORTANCE_LOW);
+                      nm.createNotificationChannel(ch);
+                      Intent open = new Intent(this, MainActivity.class);
+                      PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+                          PendingIntent.FLAG_IMMUTABLE);
+                      Notification n = new Notification.Builder(this, "monitor")
+                          .setContentTitle("Solar Monitor chal raha hai")
+                          .setContentText("Load pe nazar rakhi ja rahi hai")
+                          .setSmallIcon(android.R.drawable.stat_notify_sync)
+                          .setContentIntent(pi)
+                          .setOngoing(true)
+                          .build();
+                      startForeground(1, n);
+                      return START_STICKY;
+                  }
+              }
+              void makeChannels(){
+                  NotificationManager nm = (NotificationManager)
+                      getSystemService(Context.NOTIFICATION_SERVICE);
+                  NotificationChannel c1 = new NotificationChannel(
+                      "load1kw", "Load Warning", NotificationManager.IMPORTANCE_HIGH);
+                  c1.setVibrationPattern(new long[]{0, 300});
+                  nm.createNotificationChannel(c1);
+                  NotificationChannel c2 = new NotificationChannel(
+                      "load2kw", "Load Critical", NotificationManager.IMPORTANCE_HIGH);
+                  c2.setVibrationPattern(new long[]{0, 500, 200, 500, 200, 500});
+                  nm.createNotificationChannel(c2);
+              }
+              void pushNotification(int level, double loadW, double pvW){
+                  NotificationManager nm = (NotificationManager)
+                      getSystemService(Context.NOTIFICATION_SERVICE);
+                  Intent open = new Intent(this, MainActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(this, level, open,
+                      PendingIntent.FLAG_IMMUTABLE);
+                  String title = level == 2 ? "🔴 Load critical se zyada!" : "🟡 Load warning se zyada";
+                  String text = Math.round(loadW) + " W load, PV " + Math.round(pvW) + " W";
+                  Notification n = new Notification.Builder(this,
+                          level == 2 ? "load2kw" : "load1kw")
+                      .setContentTitle(title).setContentText(text)
+                      .setSmallIcon(android.R.drawable.stat_notify_error)
+                      .setContentIntent(pi).setAutoCancel(true).build();
+                  nm.notify(100 + level, n);
+              }
+              void pickSound(){
+                  Intent i = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE,
+                      RingtoneManager.TYPE_ALARM | RingtoneManager.TYPE_NOTIFICATION
+                      | RingtoneManager.TYPE_RINGTONE);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Alarm sound select karo");
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+                  String saved = getSharedPreferences("settings", MODE_PRIVATE)
+                      .getString("deviceSound", null);
+                  if(saved != null)
+                      i.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(saved));
+                  startActivityForResult(i, 42);
+              }
+              protected void onActivityResult(int req, int res, Intent data){
+                  super.onActivityResult(req, res, data);
+                  if(req == 42 && res == RESULT_OK && data != null){
+                      Uri uri = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+                      if(uri != null){
+                          getSharedPreferences("settings", MODE_PRIVATE).edit()
+                              .putString("deviceSound", uri.toString()).apply();
+                          addLog("🎵 Alarm sound select ho gayi");
+                          beep(1);
+                      }
+                  }
+              }
+              void beep(int times){
+                  if(!alarmOn || System.currentTimeMillis() < snoozeUntil) return;
+                  String saved = getSharedPreferences("settings", MODE_PRIVATE)
+                      .getString("deviceSound", null);
+                  new Thread(() -> {
+                      try{
+                          Vibrator vib = (Vibrator)getSystemService(Context.VIBRATOR_SERVICE);
+                          for(int i=0;i<times;i++){
+                              if(vib != null) vib.vibrate(400);
+                              if(saved != null){
+                                  Ringtone rt = RingtoneManager.getRingtone(this, Uri.parse(saved));
+                                  if(rt != null){
+                                      rt.play();
+                                      Thread.sleep(2500);
+                                      if(rt.isPlaying()) rt.stop();
+                                  }
+                              } else {
+                                  ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+                                  tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 600);
+                                  Thread.sleep(900);
+                                  tg.release();
+                              }
+                          }
+                      }catch(Exception ignored){}
+                  }).start();
+              }
+              protected void onCreate(Bundle b){
+                  super.onCreate(b);
+                  loadSettings();
+                  loadHistory();
+                  initTheme();
+                  if(checkSelfPermission("android.permission.POST_NOTIFICATIONS") != 0){
+                      requestPermissions(new String[]{
+                          "android.permission.POST_NOTIFICATIONS"}, 1);
+                  }
+                  makeChannels();
+                  startForegroundService(new Intent(this, MonitorService.class));
+                  buildUI();
+                  addNotif("ℹ App start ho gayi, background ON hai");
+                  addLog("ℹ Logging start ho gayi");
+                  new Thread(this::runLoop).start();
+              }
+              void buildUI(){
+                  LinearLayout main = new LinearLayout(this);
+                  main.setOrientation(LinearLayout.VERTICAL);
+                  main.setBackgroundColor(Color.parseColor(BG));
+                  LinearLayout tabs = new LinearLayout(this);
+                  tabs.setOrientation(LinearLayout.HORIZONTAL);
+                  tabs.setPadding(24,24,24,0);
+                  tabDash = tabButton("🏠 Dash");
+                  tabNotif = tabButton("🔔 (" + notifs.size() + ")");
+                  tabLogs = tabButton("📜 Logs");
+                  tabSet = tabButton("⚙ Set");
+                  tabDash.setOnClickListener(v -> showTab(0));
+                  tabNotif.setOnClickListener(v -> showTab(1));
+                  tabLogs.setOnClickListener(v -> showTab(2));
+                  tabSet.setOnClickListener(v -> showTab(3));
+                  Button btnTheme = new Button(this);
+                  btnTheme.setText(dark ? "☀" : "🌙");
+                  btnTheme.setTextSize(18);
+                  btnTheme.setTextColor(Color.parseColor(TEXT));
+                  GradientDrawable themeBg = new GradientDrawable();
+                  themeBg.setColor(Color.parseColor(TABOFF));
+                  themeBg.setCornerRadius(24);
+                  btnTheme.setBackground(themeBg);
+                  LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(110, 120);
+                  tlp.setMargins(6,0,6,0);
+                  btnTheme.setLayoutParams(tlp);
+                  btnTheme.setOnClickListener(v -> toggleTheme());
+                  tabs.addView(tabDash); tabs.addView(tabNotif);
+                  tabs.addView(tabLogs); tabs.addView(tabSet); tabs.addView(btnTheme);
+                  main.addView(tabs);
+                  dashScroll = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(30,20,30,30);
+                  dashScroll.addView(root);
+                  TextView title = new TextView(this);
+                  title.setText("☀ SOLAR MONITOR");
+                  title.setTextSize(28); title.setTypeface(null, Typeface.BOLD);
+                  title.setTextColor(Color.parseColor(TEXT));
+                  root.addView(title);
+                  status = new TextView(this);
+                  status.setText("Connecting...");
+                  status.setTextSize(15);
+                  status.setTextColor(Color.parseColor(SUB));
+                  status.setPadding(0,4,0,18);
+                  root.addView(status);
+                  bannerBox = new LinearLayout(this);
+                  bannerBox.setOrientation(LinearLayout.VERTICAL);
+                  bannerBox.setPadding(36,26,36,26);
+                  LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT);
+                  blp.setMargins(0,0,0,18);
+                  bannerBox.setLayoutParams(blp);
+                  banner = new TextView(this);
+                  banner.setText("Wait karen...");
+                  banner.setTextSize(19); banner.setTypeface(null, Typeface.BOLD);
+                  banner.setTextColor(Color.WHITE);
+                  bannerBox.addView(banner);
+                  setBannerColor(BANNERDEF);
+                  root.addView(bannerBox);
+                  unitsView = new TextView(this);
+                  unitsView.setText("🔢 Units tracking start ho gayi hai...");
+                  unitsView.setTextSize(17); unitsView.setTypeface(null, Typeface.BOLD);
+                  unitsView.setTextColor(Color.parseColor(TEXT));
+                  unitsView.setPadding(30,24,30,24);
+                  GradientDrawable ubg = new GradientDrawable();
+                  ubg.setColor(Color.parseColor(CARD));
+                  ubg.setCornerRadius(32);
+                  ubg.setStroke(3, Color.parseColor("#34D399"));
+                  unitsView.setBackground(ubg);
+                  LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT);
+                  ulp.setMargins(0,0,0,24);
+                  unitsView.setLayoutParams(ulp);
+                  root.addView(unitsView);
+                  String[] names = {"☀ PV", "⚡ WAPDA", "🏠 LOAD", "🔌 LOAD A",
+                                    "🔋 BATTERY", "🔌 OUTPUT", "🌡 TEMP", "⚙ MODE"};
+                  for(int r=0;r<4;r++){
+                      LinearLayout row = new LinearLayout(this);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.addView(card(r*2, names[r*2], cardColors[r*2]));
+                      row.addView(card(r*2+1, names[r*2+1], cardColors[r*2+1]));
+                      root.addView(row);
+                  }
+                  if(pvHighlighted) setCardBg(0, dark ? "#3A2A08" : "#FDE68A");
+                  if(wapdaHighlighted) setCardBg(1, dark ? "#082F49" : "#BAE6FD");
+                  // ===== GRAPHS (cards ke neeche) =====
+                  LinearLayout rangeRow = new LinearLayout(this);
+                  rangeRow.setOrientation(LinearLayout.HORIZONTAL);
+                  String[] rangeLabels = {"10 min","1 hour","6 hour","24 hour"};
+                  int[] rangeMins = {10, 60, 360, 1440};
+                  for(int i=0;i<4;i++){
+                      final int mins = rangeMins[i];
+                      Button rb = new Button(this);
+                      rb.setText(rangeLabels[i]);
+                      rb.setTextSize(14);
+                      rb.setTextColor(Color.parseColor(TEXT));
+                      GradientDrawable rbg = new GradientDrawable();
+                      rbg.setColor(Color.parseColor(TABOFF));
+                      rbg.setCornerRadius(24);
+                      rb.setBackground(rbg);
+                      LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, 110, 1);
+                      rlp.setMargins(6,0,6,18);
+                      rb.setLayoutParams(rlp);
+                      rb.setOnClickListener(v -> {
+                          graphRangeMin = mins;
+                          if(graphWatts != null) graphWatts.invalidate();
+                          if(graphBatt != null) graphBatt.invalidate();
+                      });
+                      rangeRow.addView(rb);
+                  }
+                  root.addView(rangeRow);
+                  root.addView(graphCard("📈 Live Watts   ☀ PV   ⚡ Wapda   🏠 Load", 0));
+                  root.addView(graphCard("🔢 Units per Hour   ☀ PV   ⚡ Wapda", 1));
+                  root.addView(graphCard("🔋 Battery %   🌡 Temperature °C", 2));
+                  // ===== /GRAPHS =====
+                  Button btnClose = makeButton("⏻ App Close Karo (Background Samait)");
+                  btnClose.setTextColor(Color.WHITE);
+                  GradientDrawable closeBg = new GradientDrawable();
+                  closeBg.setColor(Color.parseColor("#991B1B"));
+                  closeBg.setCornerRadius(28);
+                  btnClose.setBackground(closeBg);
+                  btnClose.setOnClickListener(v -> {
+                      stopService(new Intent(this, MonitorService.class));
+                      finishAndRemoveTask();
+                      System.exit(0);
+                  });
+                  root.addView(btnClose);
+                  main.addView(dashScroll);
+                  notifScroll = new ScrollView(this);
+                  LinearLayout nroot = new LinearLayout(this);
+                  nroot.setOrientation(LinearLayout.VERTICAL);
+                  nroot.setPadding(30,20,30,30);
+                  notifScroll.addView(nroot);
+                  TextView legend = new TextView(this);
+                  legend.setText("🔴 Critical   🟠 PV low   🟡 Warning\n🟢 Theek ho gaya   🟣 Battery   🔵 Voltage");
+                  legend.setTextColor(Color.parseColor(SUB));
+                  legend.setTextSize(15);
+                  legend.setPadding(6,0,6,20);
+                  nroot.addView(legend);
+                  Button btnClearAll = makeButton("🗑 Clear All Notifications");
+                  btnClearAll.setOnClickListener(v -> { notifs.clear(); renderNotifs(); });
+                  nroot.addView(btnClearAll);
+                  notifList = new LinearLayout(this);
+                  notifList.setOrientation(LinearLayout.VERTICAL);
+                  nroot.addView(notifList);
+                  notifScroll.setVisibility(View.GONE);
+                  main.addView(notifScroll);
+                  logScroll = new ScrollView(this);
+                  LinearLayout lroot = new LinearLayout(this);
+                  lroot.setOrientation(LinearLayout.VERTICAL);
+                  lroot.setPadding(30,20,30,30);
+                  logScroll.addView(lroot);
+                  TextView llegend = new TextView(this);
+                  llegend.setText("🔌 Load change (silent)   🔔 Alarm: Wapda > PV + margin");
+                  llegend.setTextColor(Color.parseColor(SUB));
+                  llegend.setTextSize(15);
+                  llegend.setPadding(6,0,6,20);
+                  lroot.addView(llegend);
+                  Button btnClearLogs = makeButton("🗑 Clear Logs");
+                  btnClearLogs.setOnClickListener(v -> { logs.clear(); renderLogs(); });
+                  lroot.addView(btnClearLogs);
+                  logList = new LinearLayout(this);
+                  logList.setOrientation(LinearLayout.VERTICAL);
+                  lroot.addView(logList);
+                  logScroll.setVisibility(View.GONE);
+                  main.addView(logScroll);
+                  setScroll = new ScrollView(this);
+                  LinearLayout sroot = new LinearLayout(this);
+                  sroot.setOrientation(LinearLayout.VERTICAL);
+                  sroot.setPadding(30,20,30,30);
+                  setScroll.addView(sroot);
+                  TextView stitle = new TextView(this);
+                  stitle.setText("⚙ SETTINGS");
+                  stitle.setTextSize(24); stitle.setTypeface(null, Typeface.BOLD);
+                  stitle.setTextColor(Color.parseColor(TEXT));
+                  stitle.setPadding(0,0,0,20);
+                  sroot.addView(stitle);
+                  btnAlarm = makeButton(alarmOn ? "🔔 Alarm: ON" : "🔕 Alarm: OFF");
+                  btnAlarm.setOnClickListener(v -> {
+                      alarmOn = !alarmOn;
+                      btnAlarm.setText(alarmOn ? "🔔 Alarm: ON" : "🔕 Alarm: OFF");
+                      getSharedPreferences("settings", MODE_PRIVATE).edit()
+                          .putBoolean("alarmOn", alarmOn).apply();
+                  });
+                  sroot.addView(btnAlarm);
+                  Button btnSound = makeButton("🎵 Alarm Sound Phone Se Select Karo");
+                  btnSound.setOnClickListener(v -> pickSound());
+                  sroot.addView(btnSound);
+                  Button btnTestSound = makeButton("🔊 Selected Sound Test Karo");
+                  btnTestSound.setOnClickListener(v -> beep(1));
+                  sroot.addView(btnTestSound);
+                  btnSnooze = makeButton("😴 Snooze " + snoozeMin + " min");
+                  btnSnooze.setOnClickListener(v -> {
+                      snoozeUntil = System.currentTimeMillis() + snoozeMin*60*1000L;
+                      btnSnooze.setText("😴 Snoozed " + snoozeMin + " min");
+                  });
+                  sroot.addView(btnSnooze);
+                  btnKeep = makeButton(keepNotify ? "🔁 Keep Notify: ON" : "🔁 Keep Notify: OFF");
+                  btnKeep.setOnClickListener(v -> {
+                      keepNotify = !keepNotify;
+                      btnKeep.setText(keepNotify ? "🔁 Keep Notify: ON" : "🔁 Keep Notify: OFF");
+                      getSharedPreferences("settings", MODE_PRIVATE).edit()
+                          .putBoolean("keepNotify", keepNotify).apply();
+                  });
+                  sroot.addView(btnKeep);
+                  double[] vals = setValues();
+                  for(int i=0;i<13;i++){
+                      TextView lab = new TextView(this);
+                      lab.setText(setLabels[i]);
+                      lab.setTextColor(Color.parseColor(SUB));
+                      lab.setTextSize(15);
+                      lab.setPadding(6,14,6,6);
+                      sroot.addView(lab);
+                      EditText et = new EditText(this);
+                      et.setText(vals[i] == Math.floor(vals[i])
+                          ? String.valueOf((long)vals[i]) : String.valueOf(vals[i]));
+                      et.setTextColor(Color.parseColor(TEXT));
+                      et.setTextSize(18);
+                      et.setInputType(InputType.TYPE_CLASS_NUMBER
+                          | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                      GradientDrawable ebg = new GradientDrawable();
+                      ebg.setColor(Color.parseColor(CARD));
+                      ebg.setCornerRadius(20);
+                      ebg.setStroke(2, Color.parseColor(SUB));
+                      et.setBackground(ebg);
+                      et.setPadding(30,24,30,24);
+                      sroot.addView(et);
+                      setInputs[i] = et;
+                  }
+                  Button btnSave = makeButton("💾 Save Settings");
+                  btnSave.setTextColor(Color.WHITE);
+                  GradientDrawable saveBg = new GradientDrawable();
+                  saveBg.setColor(Color.parseColor("#2563EB"));
+                  saveBg.setCornerRadius(28);
+                  btnSave.setBackground(saveBg);
+                  btnSave.setOnClickListener(v -> saveSettings());
+                  LinearLayout.LayoutParams svlp = (LinearLayout.LayoutParams)btnSave.getLayoutParams();
+                  svlp.setMargins(0,30,0,18);
+                  sroot.addView(btnSave);
+                  Button btnResetUnits = makeButton("🔢 Units Reset Karo (PV + Wapda = 0)");
+                  btnResetUnits.setOnClickListener(v -> {
+                      pvUnits = 0; wapdaUnits = 0;
+                      trackingStart = System.currentTimeMillis();
+                      getSharedPreferences("settings", MODE_PRIVATE).edit()
+                          .putLong("trackingStart", trackingStart).apply();
+                      saveUnits();
+                      addLog("🔢 Units reset ho gaye");
+                      Toast.makeText(this, "Units reset ho gaye", Toast.LENGTH_SHORT).show();
+                  });
+                  sroot.addView(btnResetUnits);
+                  Button btnClearHistory = makeButton("📈 Graph History Clear Karo");
+                  btnClearHistory.setOnClickListener(v -> {
+                      history.clear(); samples.clear();
+                      saveHistory();
+                      if(graphWatts != null) graphWatts.invalidate();
+                      if(graphUnits != null) graphUnits.invalidate();
+                      if(graphBatt != null) graphBatt.invalidate();
+                      addLog("📈 Graph history clear ho gayi");
+                      Toast.makeText(this, "History clear ho gayi", Toast.LENGTH_SHORT).show();
+                  });
+                  sroot.addView(btnClearHistory);
+                  setScroll.setVisibility(View.GONE);
+                  main.addView(setScroll);
+                  setContentView(main);
+                  showTab(currentTab);
+                  renderNotifs();
+                  renderLogs();
+              }
+              Button tabButton(String t){
+                  Button btn = new Button(this);
+                  btn.setText(t); btn.setTextSize(14);
+                  btn.setTextColor(Color.parseColor(TEXT));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 120, 1);
+                  lp.setMargins(6,0,6,0);
+                  btn.setLayoutParams(lp);
+                  return btn;
+              }
+              void showTab(int tab){
+                  currentTab = tab;
+                  dashScroll.setVisibility(tab==0 ? View.VISIBLE : View.GONE);
+                  notifScroll.setVisibility(tab==1 ? View.VISIBLE : View.GONE);
+                  logScroll.setVisibility(tab==2 ? View.VISIBLE : View.GONE);
+                  setScroll.setVisibility(tab==3 ? View.VISIBLE : View.GONE);
+                  setTabColor(tabDash, tab==0);
+                  setTabColor(tabNotif, tab==1);
+                  setTabColor(tabLogs, tab==2);
+                  setTabColor(tabSet, tab==3);
+              }
+              void setTabColor(Button btn, boolean active){
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(active ? "#2563EB" : TABOFF));
+                  bg.setCornerRadius(24);
+                  btn.setBackground(bg);
+                  btn.setTextColor(active ? Color.WHITE : Color.parseColor(TEXT));
+              }
+              void addNotif(String msg){
+                  String time = new java.text.SimpleDateFormat("dd MMM  hh:mm:ss a").format(new Date());
+                  notifs.add(0, time + "\n" + msg);
+                  runOnUiThread(this::renderNotifs);
+              }
+              void addLog(String msg){
+                  String time = new java.text.SimpleDateFormat("hh:mm:ss a").format(new Date());
+                  logs.add(0, time + "  " + msg);
+                  while(logs.size() > 300) logs.remove(logs.size()-1);
+                  runOnUiThread(this::renderLogs);
+              }
+              void setCardBg(int i, String color){
+                  runOnUiThread(() -> {
+                      if(cardBoxes[i] == null) return;
+                      GradientDrawable bg = new GradientDrawable();
+                      bg.setColor(Color.parseColor(color));
+                      bg.setCornerRadius(32);
+                      bg.setStroke(3, Color.parseColor(cardColors[i]));
+                      cardBoxes[i].setBackground(bg);
+                  });
+              }
+              void checkCardHighlight(double pvW, double wapdaW){
+                  if(prevPvW >= 0){
+                      if(!pvHighlighted && pvW - prevPvW >= highlightW){
+                          pvHighlighted = true; pvPeak = pvW;
+                          setCardBg(0, dark ? "#3A2A08" : "#FDE68A");
+                      } else if(pvHighlighted){
+                          if(pvW > pvPeak) pvPeak = pvW;
+                          if(pvPeak - pvW >= highlightW){
+                              pvHighlighted = false;
+                              setCardBg(0, CARD);
+                          }
+                      }
+                  }
+                  if(prevWapdaW >= 0){
+                      if(!wapdaHighlighted && wapdaW - prevWapdaW >= highlightW){
+                          wapdaHighlighted = true; wapdaPeak = wapdaW;
+                          setCardBg(1, dark ? "#082F49" : "#BAE6FD");
+                      } else if(wapdaHighlighted){
+                          if(wapdaW > wapdaPeak) wapdaPeak = wapdaW;
+                          if(wapdaPeak - wapdaW >= highlightW){
+                              wapdaHighlighted = false;
+                              setCardBg(1, CARD);
+                          }
+                      }
+                  }
+                  prevPvW = pvW; prevWapdaW = wapdaW;
+              }
+              void updateUnits(double pvW, double wapdaW){
+                  long now = System.currentTimeMillis();
+                  if(lastEnergyAt > 0){
+                      double dtHours = (now - lastEnergyAt) / 3600000.0;
+                      if(dtHours > 0 && dtHours < 0.01){
+                          pvUnits += pvW * dtHours / 1000.0;
+                          wapdaUnits += wapdaW * dtHours / 1000.0;
+                          saveUnits();
+                      }
+                  }
+                  lastEnergyAt = now;
+                  double elapsedMin = (now - trackingStart) / 60000.0;
+                  runOnUiThread(() -> {
+                      if(unitsView == null) return;
+                      if(elapsedMin >= unitsAfterMin){
+                          unitsView.setText("☀ PV Units: " + String.format(Locale.US,"%.3f",pvUnits)
+                              + " kWh\n⚡ Wapda Units: " + String.format(Locale.US,"%.3f",wapdaUnits)
+                              + " kWh  •  " + Math.round(elapsedMin) + " min se tracking");
+                      } else {
+                          unitsView.setText("🔢 Units tracking chal rahi hai...\n"
+                              + Math.ceil(unitsAfterMin - elapsedMin)
+                              + " min baad PV aur Wapda units dikhenge");
+                      }
+                  });
+              }
+              void logLive(double pvW, double wapdaW, double loadW, double loadA,
+                           double outV, double battPct, double temp){
+                  checkCardHighlight(pvW, wapdaW);
+                  updateUnits(pvW, wapdaW);
+                  recordSample(pvW, wapdaW, loadW, battPct, temp);
+                  if(!initialLogDone){
+                      initialLogDone = true;
+                      prevLoadA = loadA;
+                      alarmCondWas = wapdaW > pvW + alarmMarginW;
+                      addLog("🏁 Initial: ☀ PV " + Math.round(pvW) + " W  •  ⚡ Wapda "
+                          + Math.round(wapdaW) + " W  •  🏠 Load " + Math.round(loadW)
+                          + " W  •  " + String.format(Locale.US,"%.1f",loadA) + " A");
+                      return;
+                  }
+                  double diffW = 0;
+                  if(prevLoadA >= 0){
+                      double diff = loadA - prevLoadA;
+                      diffW = diff * outV;
+                      if(diffW >= logChangeW){
+                          addLog("🔌 Load added +" + String.format(Locale.US,"%.1f",diff)
+                              + " A (" + String.format(Locale.US,"%.1f",prevLoadA)
+                              + " A → " + String.format(Locale.US,"%.1f",loadA)
+                              + " A) ~ +" + Math.round(diffW) + " W"
+                              + "  •  ☀ PV " + Math.round(pvW) + " W  •  ⚡ Wapda "
+                              + Math.round(wapdaW) + " W");
+                      } else if(diffW <= -logChangeW){
+                          addLog("🔌 Load removed " + String.format(Locale.US,"%.1f",diff)
+                              + " A (" + String.format(Locale.US,"%.1f",prevLoadA)
+                              + " A → " + String.format(Locale.US,"%.1f",loadA)
+                              + " A) ~ " + Math.round(diffW) + " W"
+                              + "  •  ☀ PV " + Math.round(pvW) + " W  •  ⚡ Wapda "
+                              + Math.round(wapdaW) + " W");
+                      }
+                  }
+                  boolean alarmCond = wapdaW > pvW + alarmMarginW;
+                  if(alarmCond && !alarmCondWas && diffW > 0){
+                      addLog("🔔 ALARM: Wapda " + Math.round(wapdaW) + " W > PV "
+                          + Math.round(pvW) + " W + " + Math.round(alarmMarginW) + " W");
+                      beep(1);
+                  }
+                  alarmCondWas = alarmCond;
+                  prevLoadA = loadA;
+              }
+              void renderLogs(){
+                  if(tabLogs == null || logList == null) return;
+                  tabLogs.setText("📜 Logs (" + logs.size() + ")");
+                  logList.removeAllViews();
+                  if(logs.isEmpty()){
+                      TextView t = new TextView(this);
+                      t.setText("Koi log nahi hai");
+                      t.setTextColor(Color.parseColor(SUB));
+                      t.setTextSize(16); t.setPadding(10,30,10,10);
+                      logList.addView(t);
+                      return;
+                  }
+                  for(int i=0;i<logs.size();i++){
+                      String msg = logs.get(i);
+                      boolean device = msg.contains("Load added") || msg.contains("Load removed");
+                      boolean alarm = msg.contains("ALARM");
+                      TextView t = new TextView(this);
+                      t.setText(msg);
+                      t.setTextSize(device || alarm ? 16 : 14);
+                      if(device || alarm) t.setTypeface(null, Typeface.BOLD);
+                      t.setTextColor(Color.parseColor(alarm ? "#EF4444" : device
+                          ? (msg.contains("Load added") ? "#F59E0B" : "#34D399") : TEXT));
+                      t.setPadding(24,16,24,16);
+                      GradientDrawable bg = new GradientDrawable();
+                      bg.setColor(Color.parseColor(alarm
+                          ? (dark ? "#450A0A" : "#FECACA") : device
+                          ? (dark ? "#2A1F08" : "#FEF3C7") : CARD));
+                      bg.setCornerRadius(20);
+                      if(alarm) bg.setStroke(3, Color.parseColor("#EF4444"));
+                      else if(device) bg.setStroke(3, Color.parseColor(
+                          msg.contains("Load added") ? "#F59E0B" : "#34D399"));
+                      t.setBackground(bg);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT);
+                      lp.setMargins(0,0,0,10);
+                      t.setLayoutParams(lp);
+                      logList.addView(t);
+                  }
+              }
+              String[] notifColors(String msg){
+                  if(msg.contains("Wapda fail") || msg.contains("OVERLOAD") ||
+                     msg.contains("CRITICAL") || msg.contains("critical se zyada"))
+                      return new String[]{dark ? "#450A0A" : "#FECACA", "#EF4444"};
+                  if(msg.contains("PV ") && msg.contains("neeche"))
+                      return new String[]{dark ? "#431407" : "#FED7AA", "#F97316"};
+                  if(msg.contains("warning se zyada") || msg.contains("Temperature zyada"))
+                      return new String[]{dark ? "#422006" : "#FEF08A", "#EAB308"};
+                  if(msg.contains("wapis") || msg.contains("connect ho gaya"))
+                      return new String[]{dark ? "#052E16" : "#BBF7D0", "#22C55E"};
+                  if(msg.contains("Battery low"))
+                      return new String[]{dark ? "#2E1065" : "#DDD6FE", "#A78BFA"};
+                  if(msg.contains("voltage kharab"))
+                      return new String[]{dark ? "#172554" : "#BFDBFE", "#3B82F6"};
+                  if(msg.contains("connection toot"))
+                      return new String[]{dark ? "#3B0764" : "#F5D0FE", "#D946EF"};
+                  return new String[]{CARD, "#64748B"};
+              }
+              void renderNotifs(){
+                  if(tabNotif == null || notifList == null) return;
+                  tabNotif.setText("🔔 (" + notifs.size() + ")");
+                  notifList.removeAllViews();
+                  if(notifs.isEmpty()){
+                      TextView t = new TextView(this);
+                      t.setText("Koi notification nahi hai");
+                      t.setTextColor(Color.parseColor(SUB));
+                      t.setTextSize(16); t.setPadding(10,30,10,10);
+                      notifList.addView(t);
+                      return;
+                  }
+                  for(int i=0;i<notifs.size();i++){
+                      final int idx = i;
+                      String[] col = notifColors(notifs.get(i));
+                      LinearLayout row = new LinearLayout(this);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.setPadding(30,24,20,24);
+                      GradientDrawable bg = new GradientDrawable();
+                      bg.setColor(Color.parseColor(col[0]));
+                      bg.setCornerRadius(28);
+                      bg.setStroke(6, Color.parseColor(col[1]));
+                      row.setBackground(bg);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT);
+                      lp.setMargins(0,0,0,18);
+                      row.setLayoutParams(lp);
+                      View stripe = new View(this);
+                      stripe.setBackgroundColor(Color.parseColor(col[1]));
+                      LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(14,
+                          LinearLayout.LayoutParams.MATCH_PARENT);
+                      slp.setMargins(0,0,24,0);
+                      stripe.setLayoutParams(slp);
+                      row.addView(stripe);
+                      TextView t = new TextView(this);
+                      t.setText(notifs.get(i));
+                      t.setTextColor(Color.parseColor(TEXT)); t.setTextSize(16);
+                      t.setLayoutParams(new LinearLayout.LayoutParams(0,
+                          LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+                      row.addView(t);
+                      Button x = new Button(this);
+                      x.setText("✕"); x.setTextColor(Color.WHITE);
+                      GradientDrawable xbg = new GradientDrawable();
+                      xbg.setColor(Color.parseColor("#991B1B"));
+                      xbg.setCornerRadius(20);
+                      x.setBackground(xbg);
+                      x.setLayoutParams(new LinearLayout.LayoutParams(110,110));
+                      x.setOnClickListener(v -> { notifs.remove(idx); renderNotifs(); });
+                      row.addView(x);
+                      notifList.addView(row);
+                  }
+              }
+              Button makeButton(String t){
+                  Button btn = new Button(this);
+                  btn.setText(t); btn.setTextSize(16);
+                  btn.setTextColor(Color.parseColor(TEXT));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(BTN));
+                  bg.setCornerRadius(28);
+                  btn.setBackground(bg);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, 125);
+                  lp.setMargins(0,0,0,18);
+                  btn.setLayoutParams(lp);
+                  return btn;
+              }
+              void setBannerColor(String color){
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(color));
+                  bg.setCornerRadius(36);
+                  bannerBox.setBackground(bg);
+              }
+              LinearLayout card(int i, String name, String color){
+                  LinearLayout c = new LinearLayout(this);
+                  c.setOrientation(LinearLayout.VERTICAL);
+                  c.setPadding(30,24,30,24);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(CARD));
+                  bg.setCornerRadius(32);
+                  bg.setStroke(3, Color.parseColor(color));
+                  c.setBackground(bg);
+                  cardBoxes[i] = c;
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                      LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+                  lp.setMargins(8,0,8,20);
+                  c.setLayoutParams(lp);
+                  TextView t = new TextView(this);
+                  t.setText(name); t.setTextSize(14);
+                  t.setTypeface(null, Typeface.BOLD);
+                  t.setTextColor(Color.parseColor(color));
+                  c.addView(t);
+                  big[i] = new TextView(this);
+                  big[i].setText("--"); big[i].setTextSize(30);
+                  big[i].setTypeface(null, Typeface.BOLD);
+                  big[i].setTextColor(Color.parseColor(TEXT));
+                  c.addView(big[i]);
+                  small[i] = new TextView(this);
+                  small[i].setText(""); small[i].setTextSize(14);
+                  small[i].setTextColor(Color.parseColor(SUB));
+                  c.addView(small[i]);
+                  if(i < 3){
+                      bars[i] = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                      bars[i].setMax(6200);
+                      bars[i].setProgress(0);
+                      c.addView(bars[i]);
+                  }
+                  return c;
+              }
+              void setCard(int i, String b, String sm){
+                  runOnUiThread(() -> { big[i].setText(b); small[i].setText(sm); });
+              }
+              void setBar(int i, double w){
+                  runOnUiThread(() -> bars[i].setProgress((int)Math.min(6200, Math.max(0, w))));
+              }
+              void setStatus(String t){ runOnUiThread(() -> status.setText(t)); }
+              void setBanner(String t, String color){
+                  runOnUiThread(() -> { banner.setText(t); setBannerColor(color); });
+              }
+              void checkAlarm(double loadW, double pvW){
+                  int level = 0;
+                  if(loadW > pvW && loadW > loadCritW) level = 2;
+                  else if(loadW > pvW && loadW > loadWarnW) level = 1;
+                  long now = System.currentTimeMillis();
+                  boolean due = level > lastLevel ||
+                      (keepNotify && level > 0 && now - lastAlarmAt > keepNotifyMin*60*1000L);
+                  if(level > 0 && due){
+                      pushNotification(level, loadW, pvW);
+                      lastAlarmAt = now;
+                      if(level > lastLevel)
+                          addNotif((level==2 ? "🔴 Load critical se zyada: " : "🟡 Load warning se zyada: ")
+                              + Math.round(loadW) + " W, PV " + Math.round(pvW) + " W");
+                  }
+                  lastLevel = level;
+              }
+              void checkCritical(double gridV, double pvW, double pvV, double temp,
+                                 double battPct, double loadW, double outV){
+                  boolean wapdaOk = gridV > 50;
+                  if(!firstReading && prevWapdaOk && !wapdaOk){
+                      addNotif("⚡❌ Wapda fail ho gayi hai");
+                      beep(2);
+                  }
+                  if(!firstReading && !prevWapdaOk && wapdaOk){
+                      addNotif("⚡✅ Wapda wapis aa gayi: " + gridV + " V");
+                      beep(1);
+                  }
+                  prevWapdaOk = wapdaOk;
+                  if(wapdaOk && (gridV < 180 || gridV > 260)){
+                      if(!gridBad){ addNotif("⚠ Wapda voltage kharab hai: " + gridV + " V"); beep(2); }
+                      gridBad = true;
+                  } else gridBad = false;
+                  if(pvW > pvLowW + 100){ pvWasHigh = true; pvLowNotified = false; }
+                  if(pvWasHigh && pvW < pvLowW && pvV > 80 && !pvLowNotified){
+                      addNotif("☀⬇ PV " + Math.round(pvLowW) + "W se neeche gir gaya: " + Math.round(pvW) + " W");
+                      beep(1);
+                      pvLowNotified = true;
+                  }
+                  if(temp >= tempCritC){
+                      if(!tempCrit){ addNotif("🌡🔴 CRITICAL temperature: " + Math.round(temp) + " °C"); beep(3); }
+                      tempCrit = true;
+                  } else tempCrit = false;
+                  if(temp >= tempWarnC && temp < tempCritC){
+                      if(!tempWarn) addNotif("🌡🟡 Temperature zyada hai: " + Math.round(temp) + " °C");
+                      tempWarn = true;
+                  } else if(temp < tempWarnC - 5) tempWarn = false;
+                  if(battPct <= battLowPct){
+                      if(!battLow){ addNotif("🔋⬇ Battery low hai: " + Math.round(battPct) + "%"); beep(2); }
+                      battLow = true;
+                  } else if(battPct > battLowPct + 10) battLow = false;
+                  if(loadW > overloadW){
+                      if(!overload){ addNotif("🔴 OVERLOAD: " + Math.round(loadW) + " W"); beep(3); }
+                      overload = true;
+                  } else overload = false;
+                  if(outV < 200 || outV > 250){
+                      if(!outBad){ addNotif("🔌⚠ Output voltage kharab: " + outV + " V"); beep(2); }
+                      outBad = true;
+                  } else outBad = false;
+                  firstReading = false;
+              }
+              String phoneIp(){
+                  WifiManager wm = (WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                  int ip = wm.getConnectionInfo().getIpAddress();
+                  return (ip&0xff)+"."+((ip>>8)&0xff)+"."+((ip>>16)&0xff)+"."+((ip>>24)&0xff);
+              }
+              int crc(byte[] d){
+                  int c = 0;
+                  for(byte x : d){ c ^= (x & 0xff) << 8;
+                      for(int i=0;i<8;i++) c = ((c & 0x8000)!=0) ? ((c<<1)^0x1021)&0xffff : (c<<1)&0xffff; }
+                  return c;
+              }
+              byte[] withCrc(String content){
+                  byte[] c = content.getBytes(); int v = crc(c);
+                  int hi = (v>>8)&0xff, lo = v&0xff;
+                  if(hi==0x28||hi==0x0a||hi==0x0d) hi++;
+                  if(lo==0x28||lo==0x0a||lo==0x0d) lo++;
+                  byte[] r = new byte[c.length+3];
+                  System.arraycopy(c,0,r,0,c.length);
+                  r[c.length]=(byte)hi; r[c.length+1]=(byte)lo; r[c.length+2]='\r';
+                  return r;
+              }
+              byte[] frame(int devcode, int addr, int fc, byte[] payload){
+                  int total = 8 + payload.length;
+                  byte[] r = new byte[total];
+                  r[0]=(byte)(tid>>8); r[1]=(byte)tid; tid++;
+                  r[2]=(byte)(devcode>>8); r[3]=(byte)devcode;
+                  int wl = total - 6; r[4]=(byte)(wl>>8); r[5]=(byte)wl;
+                  r[6]=(byte)addr; r[7]=(byte)fc;
+                  System.arraycopy(payload,0,r,8,payload.length);
+                  return r;
+              }
+              void sendHeartbeat() throws Exception {
+                  Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+                  byte[] p = new byte[8];
+                  p[0]=(byte)(cal.get(Calendar.YEAR)-2000); p[1]=(byte)(cal.get(Calendar.MONTH)+1);
+                  p[2]=(byte)cal.get(Calendar.DAY_OF_MONTH); p[3]=(byte)cal.get(Calendar.HOUR_OF_DAY);
+                  p[4]=(byte)cal.get(Calendar.MINUTE); p[5]=(byte)cal.get(Calendar.SECOND);
+                  p[6]=0; p[7]=60;
+                  out.write(frame(0,1,1,p)); out.flush();
+              }
+              byte[] readExact(int n) throws Exception {
+                  byte[] r = new byte[n]; int got = 0;
+                  while(got < n){ int k = in.read(r,got,n-got); if(k<0) throw new EOFException("closed"); got += k; }
+                  return r;
+              }
+              byte[] readFrame() throws Exception {
+                  byte[] h = readExact(8);
+                  int wl = ((h[4]&0xff)<<8)|(h[5]&0xff);
+                  lastFc = h[7]&0xff;
+                  int plen = wl + 6 - 8;
+                  return plen > 0 ? readExact(plen) : new byte[0];
+              }
+              String query(String cmd) throws Exception {
+                  out.write(frame(2452,255,4,withCrc(cmd))); out.flush();
+                  socket.setSoTimeout(5000);
+                  while(true){
+                      byte[] p = readFrame();
+                      if(lastFc == 4) return new String(p);
+                  }
+              }
+              String clean(String r){
+                  String t = r.replaceAll("[^\\x20-\\x7E]"," ").trim();
+                  if(t.startsWith("(")) t = t.substring(1).trim();
+                  return t;
+              }
+              void connect() throws Exception {
+                  String myIp = phoneIp();
+                  setStatus("Phone " + myIp + "  •  Calling logger...");
+                  ServerSocket server = new ServerSocket();
+                  server.setReuseAddress(true);
+                  server.bind(new InetSocketAddress(8899));
+                  server.setSoTimeout(60000);
+                  for(int i=0;i<3;i++){
+                      byte[] msg = ("set>server=" + myIp + ":8899;").getBytes();
+                      DatagramSocket udp = new DatagramSocket();
+                      udp.send(new DatagramPacket(msg,msg.length,InetAddress.getByName(loggerIp),58899));
+                      udp.close(); Thread.sleep(1000);
+                  }
+                  socket = server.accept(); server.close();
+                  in = socket.getInputStream(); out = socket.getOutputStream();
+                  sendHeartbeat();
+                  socket.setSoTimeout(10000);
+                  readFrame();
+                  addNotif("✅ Inverter se connect ho gaya");
+                  addLog("✅ Inverter se connect ho gaya");
+                  prevLoadA = -1;
+                  prevPvW = -1; prevWapdaW = -1;
+                  lastEnergyAt = 0;
+              }
+              double num(String[] f, int i){
+                  try{ return Double.parseDouble(f[i]); }catch(Exception e){ return 0; }
+              }
+              void runLoop(){
+                  while(true){
+                      try{
+                          connect();
+                          long lastBeat = System.currentTimeMillis();
+                          while(true){
+                              if(System.currentTimeMillis() - lastBeat > 45000){
+                                  sendHeartbeat(); lastBeat = System.currentTimeMillis();
+                              }
+                              String gs = clean(query("QPIGS"));
+                              String mod = clean(query("QMOD"));
+                              String[] f = gs.split("\\s+");
+                              if(f.length >= 16){
+                                  double gridV=num(f,0), gridHz=num(f,1);
+                                  double outV=num(f,2), outHz=num(f,3);
+                                  double outVA=num(f,4), loadW=num(f,5), loadPct=num(f,6);
+                                  double battV=num(f,8), chargeA=num(f,9), battPct=num(f,10);
+                                  double temp=num(f,11), pvA=num(f,12), pvV=num(f,13);
+                                  double dischargeA=num(f,15);
+                                  double pvW = pvV * pvA;
+                                  double loadA = outV > 0 ? outVA / outV : 0;
+                                  double wapdaW = loadW - pvW + battV*chargeA - battV*dischargeA;
+                                  if(wapdaW < 0 || gridV < 50) wapdaW = 0;
+                                  String mode = mod.startsWith("L") ? "Line (Wapda)" :
+                                                mod.startsWith("B") ? "Battery" :
+                                                mod.startsWith("S") ? "Standby" :
+                                                mod.startsWith("H") ? "Hybrid / PV" : mod;
+                                  setStatus("● LIVE  •  " + mode + "  •  " +
+                                      new java.text.SimpleDateFormat("HH:mm:ss").format(new Date()));
+                                  if(pvW >= loadW && pvW > 50){
+                                      setBanner("☀ PV pura load utha raha hai\nExtra " + Math.round(pvW-loadW) + " W", "#166534");
+                                  } else if(loadW > loadCritW && loadW > pvW){
+                                      setBanner("🔴 Load critical se zyada hai!\nSharing: Wapda " + Math.round(wapdaW) + " W", "#991B1B");
+                                  } else if(loadW > loadWarnW && loadW > pvW){
+                                      setBanner("🟡 Load warning se zyada hai\nSharing: Wapda " + Math.round(wapdaW) + " W", "#92400E");
+                                  } else if(pvW > 50){
+                                      setBanner("⚡ Sharing mode\nPV " + Math.round(pvW) + " W  •  Wapda " + Math.round(wapdaW) + " W", "#1E40AF");
+                                  } else {
+                                      setBanner("🌙 PV band hai, load Wapda pe hai\nWapda " + Math.round(wapdaW) + " W", BANNERDEF);
+                                  }
+                                  checkAlarm(loadW, pvW);
+                                  checkCritical(gridV, pvW, pvV, temp, battPct, loadW, outV);
+                                  logLive(pvW, wapdaW, loadW, loadA, outV, battPct, temp);
+                                  setCard(0, Math.round(pvW) + " W", pvV + " V • " + pvA + " A");
+                                  setCard(1, Math.round(wapdaW) + " W", gridV + " V • " + gridHz + " Hz");
+                                  setCard(2, Math.round(loadW) + " W",
+                                      Math.round(loadPct) + "% • " + Math.round(outVA) + " VA");
+                                  setCard(3, String.format(Locale.US, "%.1f A", loadA),
+                                      outV + " V • " + outHz + " Hz");
+                                  setCard(4, battV + " V",
+                                      Math.round(battPct) + "% • Ch " + chargeA + "A • Dis " + dischargeA + "A");
+                                  setCard(5, outV + " V", outHz + " Hz • " + Math.round(outVA) + " VA");
+                                  setCard(6, Math.round(temp) + " °C",
+                                      temp >= tempCritC ? "CRITICAL" : temp >= tempWarnC ? "Zyada hai" : "Normal");
+                                  setCard(7, mode, "Inverter mode");
+                                  setBar(0, pvW); setBar(1, wapdaW); setBar(2, loadW);
+                              }
+                              Thread.sleep(3000);
+                          }
+                      }catch(Exception e){
+                          setStatus("Disconnected, retrying...");
+                          setBanner("Connection toota, dobara try ho raha hai...", BANNERDEF);
+                          addNotif("❌ Inverter se connection toot gaya");
+                          addLog("❌ Inverter se connection toot gaya");
+                          try{ Thread.sleep(5000); }catch(Exception ignored){}
+                      }
+                  }
+              }
+          }
+          EOF
+      - name: Build APK
+        run: |
+          export ANDROID_HOME=$ANDROID_SDK_ROOT
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" || true
+          gradle wrapper --gradle-version 8.7
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk SolarMonitor-v21.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SolarMonitor-v21
+          path: SolarMonitor-v21.apk
